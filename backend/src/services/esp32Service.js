@@ -88,6 +88,8 @@ function parseDeviceStatus(body) {
       rssi: Number.isFinite(wifi.rssi) ? wifi.rssi : null,
     },
     temperature: parseTemperature(body),
+    delivery:
+      body.delivery && typeof body.delivery === 'object' ? body.delivery : null,
     subsystems: {
       temperature:
         typeof subsystems.temperature === 'string'
@@ -158,6 +160,14 @@ async function pollOnce() {
     if (state.consecutiveFailures >= config.esp32.failuresBeforeOffline) {
       console.log(
         `[esp32] device back online after ${state.consecutiveFailures} failed polls`
+      );
+    }
+
+    // Reconciliation: the poller is how a delivery's final amount reaches
+    // the record, so no separate confirmation channel is needed.
+    if (deliveryObserver && res.data && res.data.delivery) {
+      Promise.resolve(deliveryObserver(res.data.delivery, observedAt)).catch(
+        (e) => console.error('[esp32] delivery reconcile failed:', e.message)
       );
     }
 
@@ -265,4 +275,87 @@ function assertDeviceOnline() {
   return snapshot.device;
 }
 
-module.exports = { start, stop, pollOnce, getSnapshot, assertDeviceOnline };
+// Delivery completion is learned from the poll that already runs every few
+// seconds, rather than through a second mechanism. delivery.service
+// registers here; this module never imports it, so there is no cycle.
+let deliveryObserver = null;
+
+function onDeliveryUpdate(callback) {
+  deliveryObserver = callback;
+}
+
+// Sends a dose in UNITS. The device converts to steps and applies its own
+// independent limit. This module never computes steps.
+//
+// The device replies 202 immediately and delivers over the following
+// seconds; the poller reconciles the final amount.
+async function sendDeliveryCommand(commandId, units) {
+  const snapshot = getSnapshot();
+
+  if (snapshot.status !== 'online') {
+    const err = new Error(
+      'The delivery device is not reachable. Delivery is on hold until it responds.'
+    );
+    err.status = 409;
+    err.code = 'DEVICE_OFFLINE';
+    throw err;
+  }
+
+  try {
+    const res = await axios.post(
+      `${config.esp32.baseUrl}/deliver`,
+      { commandId, units },
+      {
+        timeout: config.esp32.timeoutMs,
+        headers: { 'Content-Type': 'application/json' },
+        validateStatus: (code) => code === 202 || code === 200 || code === 400 || code === 409,
+      }
+    );
+
+    const body = res.data || {};
+
+    if (res.status === 202 && body.accepted === true) {
+      return { accepted: true, duplicate: false, steps: body.steps, raw: body };
+    }
+
+    if (body.duplicate === true) {
+      return { accepted: false, duplicate: true, raw: body };
+    }
+
+    // The device refused. Its reason is carried through unchanged: a dose
+    // the backend allowed but the firmware did not is exactly the disagreement
+    // the second validation layer exists to surface.
+    const err = new Error(
+      `Device refused the delivery: ${body.error || 'unknown reason'}`
+    );
+    err.status = 409;
+    err.code = 'DEVICE_REFUSED';
+    err.deviceError = body.error || null;
+    throw err;
+  } catch (err) {
+    if (err.code === 'DEVICE_REFUSED') throw err;
+
+    // A lost response is the dangerous case: the device may have accepted.
+    // This is reported distinctly so the record is left pending rather than
+    // marked failed, and the poller can discover what actually happened.
+    const sendErr = new Error(
+      err.code === 'ECONNABORTED'
+        ? 'The device did not confirm in time. The delivery may or may not have started.'
+        : `Could not reach the device: ${err.message}`
+    );
+    sendErr.status = 503;
+    sendErr.code =
+      err.code === 'ECONNABORTED' ? 'DEVICE_UNCONFIRMED' : 'DEVICE_UNREACHABLE';
+    throw sendErr;
+  }
+}
+
+module.exports = {
+  start,
+  stop,
+  pollOnce,
+  getSnapshot,
+  assertDeviceOnline,
+  sendDeliveryCommand,
+  onDeliveryUpdate,
+};
