@@ -1,8 +1,8 @@
 // Insulin delivery research prototype — device firmware.
 //
-// Stage 7.5: networking, temperature monitoring and an on-device display.
-// The device serves a JSON status endpoint that the backend polls. It has no
-// actuators yet; delivery arrives at stage 8.
+// Stage 8.1: networking, temperature, display and motor control. The motor
+// is driven here only through a test endpoint; the validated delivery
+// command path arrives at 8.2.
 //
 // The device never pushes to the backend. All communication is the backend
 // polling this device.
@@ -18,21 +18,28 @@
 #include "secrets.h"
 #include "temperature.h"
 #include "display.h"
+#include "motor.h"
 
 // ---------------------------------------------------------------------------
 // Configuration
 // ---------------------------------------------------------------------------
 
-static const char* FIRMWARE_VERSION = "0.7.5";
+static const char* FIRMWARE_VERSION = "0.8.1";
 static const uint16_t HTTP_PORT = 80;
 
 #define RGB_LED_PIN 48
 #define NUM_LEDS 1
 static const uint8_t LED_BRIGHTNESS = 10;
 
-// Shared I2C bus: the BME280 and the SSD1306 both live here.
+// Shared I2C bus: BME280 and SSD1306.
 #define I2C_SDA_PIN 4
 #define I2C_SCL_PIN 14
+
+// ULN2003 driver inputs.
+#define MOTOR_IN1_PIN 5
+#define MOTOR_IN2_PIN 6
+#define MOTOR_IN3_PIN 7
+#define MOTOR_IN4_PIN 15
 
 static const int WIFI_MAX_ATTEMPTS = 30;
 static const uint16_t WIFI_ATTEMPT_DELAY_MS = 500;
@@ -56,6 +63,10 @@ static bool serverStarted = false;
 
 // ---------------------------------------------------------------------------
 // LED status
+//
+// Priority: critical temperature, then motor running, then warning, then
+// normal. Critical outranks everything because it means the insulin may
+// already be compromised.
 // ---------------------------------------------------------------------------
 
 enum DeviceState {
@@ -76,15 +87,20 @@ void applyStateColor() {
   if (deviceState == STATE_READY) {
     TemperatureReading t = temperatureGet();
 
-    if (t.available) {
-      if (t.status == TEMP_CRITICAL_HOT || t.status == TEMP_CRITICAL_COLD) {
-        setColor(255, 0, 0);
-        return;
-      }
-      if (t.status == TEMP_WARNING_HOT) {
-        setColor(255, 90, 0);
-        return;
-      }
+    if (t.available &&
+        (t.status == TEMP_CRITICAL_HOT || t.status == TEMP_CRITICAL_COLD)) {
+      setColor(255, 0, 0);
+      return;
+    }
+
+    if (motorBusy()) {
+      setColor(255, 0, 255);   // magenta while the motor is turning
+      return;
+    }
+
+    if (t.available && t.status == TEMP_WARNING_HOT) {
+      setColor(255, 90, 0);
+      return;
     }
 
     setColor(0, 255, 0);
@@ -115,6 +131,10 @@ const char* stateName() {
 }
 
 void blinkActivity() {
+  // Skipped while the motor runs: a 20 ms delay here would stall stepping
+  // and the magenta state is more useful than the poll blink.
+  if (motorBusy()) return;
+
   setColor(255, 255, 255);
   delay(20);
   applyStateColor();
@@ -124,8 +144,6 @@ void blinkActivity() {
 // Display
 // ---------------------------------------------------------------------------
 
-// Gathers what the device currently knows and hands it to the display as one
-// frame, rather than letting callers write to the screen piecemeal.
 void refreshDisplay() {
   DisplayState s;
   s.deviceState = stateName();
@@ -172,6 +190,21 @@ void addTemperature(JsonDocument& doc) {
   limits["criticalHighC"] = TEMP_CRITICAL_HIGH_C;
 }
 
+void addMotor(JsonDocument& doc) {
+  MotorState m = motorGet();
+
+  JsonObject motor = doc["motor"].to<JsonObject>();
+  motor["present"] = m.present;
+  motor["busy"] = m.busy;
+  motor["energised"] = m.energised;
+  motor["stepsRemaining"] = m.stepsRemaining;
+  motor["stepsCompleted"] = m.stepsCompleted;
+  motor["totalStepsForward"] = m.totalStepsForward;
+  motor["totalStepsReverse"] = m.totalStepsReverse;
+  motor["halfStepsPerRevolution"] = MOTOR_HALF_STEPS_PER_REV;
+  motor["maxStepsPerCommand"] = MOTOR_MAX_STEPS_PER_COMMAND;
+}
+
 void handleStatus() {
   pollCount++;
 
@@ -191,6 +224,7 @@ void handleStatus() {
   wifi["rssi"] = WiFi.RSSI();
 
   addTemperature(doc);
+  addMotor(doc);
 
   JsonObject display = doc["display"].to<JsonObject>();
   display["present"] = displayPresent();
@@ -199,7 +233,9 @@ void handleStatus() {
   JsonObject subsystems = doc["subsystems"].to<JsonObject>();
   subsystems["temperature"] =
       temperatureSensorPresent() ? "ready" : "not_available";
-  subsystems["delivery"] = "not_implemented";
+  // Honest about scope: the motor turns, but no validated delivery path
+  // exists yet. That arrives at 8.2.
+  subsystems["delivery"] = "test_only";
   subsystems["display"] = displayPresent() ? "ready" : "not_available";
 
   blinkActivity();
@@ -258,8 +294,64 @@ void handleTestTemperature() {
   sendJson(200, doc);
 }
 
+// Test only. POST /test/motor?steps=4096 runs the motor; a negative value
+// reverses. DELETE stops immediately. This endpoint does no validation
+// beyond the firmware step limit — the validated path arrives at 8.2.
+void handleTestMotor() {
+  if (server.method() == HTTP_DELETE) {
+    motorStop();
+    applyStateColor();
+
+    JsonDocument doc;
+    doc["ok"] = true;
+    doc["stopped"] = true;
+    sendJson(200, doc);
+    return;
+  }
+
+  if (!server.hasArg("steps")) {
+    JsonDocument doc;
+    doc["ok"] = false;
+    doc["error"] = "missing_parameter";
+    doc["detail"] = "Supply a step count as ?steps=<n>, negative to reverse";
+    sendJson(400, doc);
+    return;
+  }
+
+  int32_t steps = server.arg("steps").toInt();
+
+  if (motorBusy()) {
+    JsonDocument doc;
+    doc["ok"] = false;
+    doc["error"] = "motor_busy";
+    doc["stepsRemaining"] = motorGet().stepsRemaining;
+    sendJson(409, doc);
+    return;
+  }
+
+  if (!motorStart(steps)) {
+    JsonDocument doc;
+    doc["ok"] = false;
+    doc["error"] = "rejected";
+    doc["detail"] = "Step count is zero or exceeds the firmware limit";
+    doc["maxStepsPerCommand"] = MOTOR_MAX_STEPS_PER_COMMAND;
+    sendJson(400, doc);
+    return;
+  }
+
+  applyStateColor();
+
+  JsonDocument doc;
+  doc["ok"] = true;
+  doc["steps"] = steps;
+  doc["estimatedSeconds"] =
+      (abs(steps) * MOTOR_STEP_INTERVAL_US) / 1000000.0f;
+  sendJson(200, doc);
+}
+
 void handleRoot() {
   TemperatureReading t = temperatureGet();
+  MotorState m = motorGet();
 
   String tempLine;
   if (t.available) {
@@ -288,6 +380,9 @@ void handleRoot() {
                 (displayPresent()
                      ? "SSD1306 at 0x" + String(displayAddress(), HEX)
                      : "not detected") + "</p>"
+                "<p>Motor: " + String(m.busy ? "running" : "idle") +
+                ", " + String(m.totalStepsForward) + " fwd / " +
+                String(m.totalStepsReverse) + " rev steps total</p>"
                 "<hr>"
                 "<p><a href='/status'>/status</a> (JSON, polled by backend)</p>"
                 "<p><a href='/health'>/health</a> (JSON, liveness)</p>"
@@ -372,7 +467,9 @@ void startServices() {
     if (TEST_CONTROLS_ENABLED) {
       server.on("/test/temperature", HTTP_POST, handleTestTemperature);
       server.on("/test/temperature", HTTP_DELETE, handleTestTemperature);
-      Serial.println("  Test controls enabled (/test/temperature)");
+      server.on("/test/motor", HTTP_POST, handleTestMotor);
+      server.on("/test/motor", HTTP_DELETE, handleTestMotor);
+      Serial.println("  Test controls enabled (/test/temperature, /test/motor)");
     }
 
     server.onNotFound(handleNotFound);
@@ -402,6 +499,13 @@ void maintainWifi() {
   if (deviceState == STATE_READY) {
     Serial.println("WiFi connection lost.");
     setState(STATE_WIFI_FAILED);
+
+    // Losing the network while the motor runs leaves nothing able to stop
+    // it. The safe response is to halt.
+    if (motorBusy()) {
+      Serial.println("  Motor halted: network lost mid-move.");
+      motorStop();
+    }
   }
 
   if (now - lastReconnectAttempt < WIFI_RECONNECT_COOLDOWN_MS) return;
@@ -433,12 +537,26 @@ void setup() {
   Serial.println("Academic research prototype. Not for clinical use.");
   Serial.println("=====================================");
 
+  // Motor first, so its pins are driven LOW before anything else runs. A
+  // floating ULN2003 input can energise a coil.
+  motorBegin(MOTOR_IN1_PIN, MOTOR_IN2_PIN, MOTOR_IN3_PIN, MOTOR_IN4_PIN);
+  Serial.print("Motor on IN1=");
+  Serial.print(MOTOR_IN1_PIN);
+  Serial.print(" IN2=");
+  Serial.print(MOTOR_IN2_PIN);
+  Serial.print(" IN3=");
+  Serial.print(MOTOR_IN3_PIN);
+  Serial.print(" IN4=");
+  Serial.print(MOTOR_IN4_PIN);
+  Serial.print(", ");
+  Serial.print(MOTOR_HALF_STEPS_PER_REV);
+  Serial.println(" half-steps per revolution");
+
   Serial.print("I2C bus on SDA=");
   Serial.print(I2C_SDA_PIN);
   Serial.print(" SCL=");
   Serial.println(I2C_SCL_PIN);
 
-  // Temperature first: it calls Wire.begin, which the display then shares.
   if (temperatureBegin(I2C_SDA_PIN, I2C_SCL_PIN)) {
     Serial.print("  Sensor: ");
     Serial.print(temperatureChipName());
@@ -456,11 +574,8 @@ void setup() {
     }
   } else {
     Serial.println("  Sensor: none found, temperature reports unavailable");
-    Serial.println("    Check: SDA/SCL not swapped, VIN on 3V3, wiring secure");
   }
 
-  // Absent display is not an error. The device works without it and reports
-  // display as not_available.
   if (displayBegin()) {
     Serial.print("  Display: SSD1306 at 0x");
     Serial.println(displayAddress(), HEX);
@@ -477,13 +592,16 @@ void setup() {
 }
 
 void loop() {
+  // Stepping first and every pass: it is the only time-critical work here.
+  motorUpdate();
+
   server.handleClient();
   maintainWifi();
   temperatureUpdate();
   refreshDisplay();
 
   static uint32_t lastLedRefresh = 0;
-  if (millis() - lastLedRefresh > 2000) {
+  if (millis() - lastLedRefresh > 500) {
     lastLedRefresh = millis();
     applyStateColor();
   }

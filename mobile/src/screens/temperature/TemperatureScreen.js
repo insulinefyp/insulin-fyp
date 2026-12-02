@@ -9,6 +9,7 @@ import {
   View,
 } from 'react-native';
 import TemperatureCard from '../../components/TemperatureCard';
+import TemperatureChart from '../../components/TemperatureChart';
 import {
   useTemperatureExcursions,
   useTemperatureHistory,
@@ -82,6 +83,7 @@ export default function TemperatureScreen() {
           <Text style={styles.muted}>No readings recorded yet.</Text>
         ) : (
           <>
+            <TemperatureChart history={history.data} />
             <View style={styles.statsRow}>
               <Stat label="Lowest" value={`${formatCelsius(history.data.min)} °C`} />
               <Stat label="Highest" value={`${formatCelsius(history.data.max)} °C`} />

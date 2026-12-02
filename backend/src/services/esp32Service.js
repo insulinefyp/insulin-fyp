@@ -153,9 +153,11 @@ async function pollOnce() {
         });
     }
 
-    if (state.consecutiveFailures > 0) {
+    // Only announced when the device had actually been declared offline.
+    // A single dropped poll on a weak link is normal and not worth logging.
+    if (state.consecutiveFailures >= config.esp32.failuresBeforeOffline) {
       console.log(
-        `[esp32] device reachable again after ${state.consecutiveFailures} failed poll(s)`
+        `[esp32] device back online after ${state.consecutiveFailures} failed polls`
       );
     }
 
