@@ -97,4 +97,12 @@ export const api = {
       `/device/temperature/excursions?includeSimulated=${includeSimulated}`,
       { auth: true }
     ),
+
+  getDeliveryStatus: () => request('/delivery', { auth: true }),
+  getDeliveryHistory: (limit = 20) =>
+    request(`/delivery/history?limit=${limit}`, { auth: true }),
+  requestDelivery: (payload) =>
+    request('/delivery', { method: 'POST', body: payload, auth: true }),
+  abortDelivery: () =>
+    request('/delivery/active', { method: 'DELETE', auth: true }),
 };
