@@ -1,11 +1,11 @@
 // Insulin delivery research prototype — device firmware.
 //
-// Stage 8.1: networking, temperature, display and motor control. The motor
-// is driven here only through a test endpoint; the validated delivery
-// command path arrives at 8.2.
+// Stage 8.2: networking, temperature, display, motor and the delivery
+// endpoint. Commands arrive in units; this device converts them to steps
+// and re-validates against its own limit before actuating.
 //
 // The device never pushes to the backend. All communication is the backend
-// polling this device.
+// polling or commanding this device.
 
 #include "soc/soc.h"
 #include "soc/rtc_cntl_reg.h"
@@ -19,23 +19,22 @@
 #include "temperature.h"
 #include "display.h"
 #include "motor.h"
+#include "delivery.h"
 
 // ---------------------------------------------------------------------------
 // Configuration
 // ---------------------------------------------------------------------------
 
-static const char* FIRMWARE_VERSION = "0.8.1";
+static const char* FIRMWARE_VERSION = "0.8.2";
 static const uint16_t HTTP_PORT = 80;
 
 #define RGB_LED_PIN 48
 #define NUM_LEDS 1
 static const uint8_t LED_BRIGHTNESS = 10;
 
-// Shared I2C bus: BME280 and SSD1306.
 #define I2C_SDA_PIN 4
 #define I2C_SCL_PIN 14
 
-// ULN2003 driver inputs.
 #define MOTOR_IN1_PIN 5
 #define MOTOR_IN2_PIN 6
 #define MOTOR_IN3_PIN 7
@@ -64,8 +63,8 @@ static bool serverStarted = false;
 // ---------------------------------------------------------------------------
 // LED status
 //
-// Priority: critical temperature, then motor running, then warning, then
-// normal. Critical outranks everything because it means the insulin may
+// Priority: critical temperature, then delivery in progress, then warning,
+// then normal. Critical outranks delivery because it means the insulin may
 // already be compromised.
 // ---------------------------------------------------------------------------
 
@@ -93,8 +92,8 @@ void applyStateColor() {
       return;
     }
 
-    if (motorBusy()) {
-      setColor(255, 0, 255);   // magenta while the motor is turning
+    if (deliveryActive() || motorBusy()) {
+      setColor(255, 0, 255);   // magenta while delivering
       return;
     }
 
@@ -131,9 +130,9 @@ const char* stateName() {
 }
 
 void blinkActivity() {
-  // Skipped while the motor runs: a 20 ms delay here would stall stepping
-  // and the magenta state is more useful than the poll blink.
-  if (motorBusy()) return;
+  // Skipped mid-delivery: a 20 ms delay would stall stepping, and magenta
+  // is more informative than the poll blink.
+  if (deliveryActive() || motorBusy()) return;
 
   setColor(255, 255, 255);
   delay(20);
@@ -145,6 +144,8 @@ void blinkActivity() {
 // ---------------------------------------------------------------------------
 
 void refreshDisplay() {
+  DeliveryStatus d = deliveryGet();
+
   DisplayState s;
   s.deviceState = stateName();
   s.wifiConnected = (WiFi.status() == WL_CONNECTED);
@@ -152,6 +153,9 @@ void refreshDisplay() {
   s.ipAddress = WiFi.localIP().toString();
   s.uptimeSeconds = (millis() - bootMillis) / 1000;
   s.temperature = temperatureGet();
+  s.deliveryActive = (d.state == DELIVERY_RUNNING);
+  s.deliveryRequestedUnits = d.requestedUnits;
+  s.deliveryDeliveredUnits = d.deliveredUnits;
 
   displayUpdate(s);
 }
@@ -190,19 +194,35 @@ void addTemperature(JsonDocument& doc) {
   limits["criticalHighC"] = TEMP_CRITICAL_HIGH_C;
 }
 
-void addMotor(JsonDocument& doc) {
+void addDelivery(JsonDocument& doc) {
+  DeliveryStatus d = deliveryGet();
   MotorState m = motorGet();
 
-  JsonObject motor = doc["motor"].to<JsonObject>();
-  motor["present"] = m.present;
-  motor["busy"] = m.busy;
-  motor["energised"] = m.energised;
-  motor["stepsRemaining"] = m.stepsRemaining;
-  motor["stepsCompleted"] = m.stepsCompleted;
-  motor["totalStepsForward"] = m.totalStepsForward;
-  motor["totalStepsReverse"] = m.totalStepsReverse;
-  motor["halfStepsPerRevolution"] = MOTOR_HALF_STEPS_PER_REV;
-  motor["maxStepsPerCommand"] = MOTOR_MAX_STEPS_PER_COMMAND;
+  JsonObject del = doc["delivery"].to<JsonObject>();
+  del["state"] = deliveryStateName(d.state);
+  del["active"] = (d.state == DELIVERY_RUNNING);
+  del["commandId"] = d.commandId.length() ? d.commandId : String("");
+  del["requestedUnits"] = roundf(d.requestedUnits * 100.0f) / 100.0f;
+  del["deliveredUnits"] = roundf(d.deliveredUnits * 100.0f) / 100.0f;
+  del["requestedSteps"] = d.requestedSteps;
+  del["completedSteps"] = d.completedSteps;
+  del["durationMillis"] = d.durationMillis;
+  del["totalUnitsDelivered"] = roundf(d.totalUnitsDelivered * 100.0f) / 100.0f;
+  del["commandCount"] = d.commandCount;
+
+  // The firmware's own limits, reported so the backend can verify they are
+  // what it expects rather than assuming.
+  JsonObject lim = del["firmwareLimits"].to<JsonObject>();
+  lim["maxUnitsPerCommand"] = DELIVERY_MAX_UNITS_PER_COMMAND;
+  lim["minUnitsPerCommand"] = DELIVERY_MIN_UNITS_PER_COMMAND;
+  lim["stepsPerUnit"] = DELIVERY_STEPS_PER_UNIT;
+  lim["maxStepsPerCommand"] = MOTOR_MAX_STEPS_PER_COMMAND;
+
+  JsonObject mot = del["motor"].to<JsonObject>();
+  mot["busy"] = m.busy;
+  mot["energised"] = m.energised;
+  mot["stepsRemaining"] = m.stepsRemaining;
+  mot["halfStepsPerRevolution"] = MOTOR_HALF_STEPS_PER_REV;
 }
 
 void handleStatus() {
@@ -224,7 +244,7 @@ void handleStatus() {
   wifi["rssi"] = WiFi.RSSI();
 
   addTemperature(doc);
-  addMotor(doc);
+  addDelivery(doc);
 
   JsonObject display = doc["display"].to<JsonObject>();
   display["present"] = displayPresent();
@@ -233,9 +253,7 @@ void handleStatus() {
   JsonObject subsystems = doc["subsystems"].to<JsonObject>();
   subsystems["temperature"] =
       temperatureSensorPresent() ? "ready" : "not_available";
-  // Honest about scope: the motor turns, but no validated delivery path
-  // exists yet. That arrives at 8.2.
-  subsystems["delivery"] = "test_only";
+  subsystems["delivery"] = motorGet().present ? "ready" : "not_available";
   subsystems["display"] = displayPresent() ? "ready" : "not_available";
 
   blinkActivity();
@@ -246,6 +264,123 @@ void handleHealth() {
   JsonDocument doc;
   doc["ok"] = true;
   doc["uptimeSeconds"] = (millis() - bootMillis) / 1000;
+  sendJson(200, doc);
+}
+
+// POST /deliver  { "commandId": "...", "units": 2.5 }
+//
+// The second validation layer. The backend has already checked this dose
+// against the patient's parameters; this checks it against the firmware's
+// own absolute limit, which knows nothing about the patient.
+void handleDeliver() {
+  String body = server.arg("plain");
+
+  JsonDocument req;
+  DeserializationError err = deserializeJson(req, body);
+
+  if (err) {
+    JsonDocument doc;
+    doc["ok"] = false;
+    doc["error"] = "invalid_json";
+    doc["detail"] = err.c_str();
+    sendJson(400, doc);
+    return;
+  }
+
+  if (!req["units"].is<float>() && !req["units"].is<int>()) {
+    JsonDocument doc;
+    doc["ok"] = false;
+    doc["error"] = "missing_units";
+    doc["detail"] = "Body must contain a numeric units field";
+    sendJson(400, doc);
+    return;
+  }
+
+  String commandId = req["commandId"].is<const char*>()
+                         ? String((const char*)req["commandId"])
+                         : String("");
+  float units = req["units"].as<float>();
+
+  DeliveryResult result = deliveryStart(commandId, units);
+
+  if (result == DELIVERY_DUPLICATE) {
+    // Not an error. The backend retried after a lost response; it gets the
+    // original outcome instead of a second delivery.
+    DeliveryStatus d = deliveryGet();
+
+    JsonDocument doc;
+    doc["ok"] = true;
+    doc["accepted"] = false;
+    doc["duplicate"] = true;
+    doc["commandId"] = commandId;
+    doc["state"] = deliveryStateName(d.state);
+    doc["deliveredUnits"] = roundf(d.deliveredUnits * 100.0f) / 100.0f;
+    sendJson(200, doc);
+    return;
+  }
+
+  if (result != DELIVERY_ACCEPTED) {
+    JsonDocument doc;
+    doc["ok"] = false;
+    doc["accepted"] = false;
+    doc["error"] = deliveryResultName(result);
+    doc["commandId"] = commandId;
+    doc["requestedUnits"] = units;
+    doc["maxUnitsPerCommand"] = DELIVERY_MAX_UNITS_PER_COMMAND;
+    doc["minUnitsPerCommand"] = DELIVERY_MIN_UNITS_PER_COMMAND;
+
+    int code = (result == DELIVERY_REJECTED_BUSY) ? 409 : 400;
+    sendJson(code, doc);
+    return;
+  }
+
+  applyStateColor();
+  refreshDisplay();
+
+  DeliveryStatus d = deliveryGet();
+
+  Serial.print("[delivery] accepted ");
+  Serial.print(units, 2);
+  Serial.print(" U = ");
+  Serial.print(d.requestedSteps);
+  Serial.print(" steps, id=");
+  Serial.println(commandId);
+
+  JsonDocument doc;
+  doc["ok"] = true;
+  doc["accepted"] = true;
+  doc["commandId"] = commandId;
+  doc["units"] = units;
+  doc["steps"] = d.requestedSteps;
+  doc["estimatedSeconds"] =
+      (d.requestedSteps * MOTOR_STEP_INTERVAL_US) / 1000000.0f;
+  sendJson(202, doc);
+}
+
+// DELETE /deliver — halt mid-delivery. The partial amount is retained and
+// reported, because the system must know what actually went in.
+void handleDeliverAbort() {
+  DeliveryStatus before = deliveryGet();
+  bool wasRunning = (before.state == DELIVERY_RUNNING);
+
+  deliveryAbort();
+  applyStateColor();
+  refreshDisplay();
+
+  DeliveryStatus after = deliveryGet();
+
+  if (wasRunning) {
+    Serial.print("[delivery] aborted after ");
+    Serial.print(after.deliveredUnits, 2);
+    Serial.println(" U");
+  }
+
+  JsonDocument doc;
+  doc["ok"] = true;
+  doc["wasRunning"] = wasRunning;
+  doc["state"] = deliveryStateName(after.state);
+  doc["deliveredUnits"] = roundf(after.deliveredUnits * 100.0f) / 100.0f;
+  doc["requestedUnits"] = roundf(after.requestedUnits * 100.0f) / 100.0f;
   sendJson(200, doc);
 }
 
@@ -277,7 +412,6 @@ void handleTestTemperature() {
     JsonDocument doc;
     doc["ok"] = false;
     doc["error"] = "out_of_range";
-    doc["detail"] = "Temperature must be between -40 and 125 C";
     sendJson(400, doc);
     return;
   }
@@ -294,9 +428,8 @@ void handleTestTemperature() {
   sendJson(200, doc);
 }
 
-// Test only. POST /test/motor?steps=4096 runs the motor; a negative value
-// reverses. DELETE stops immediately. This endpoint does no validation
-// beyond the firmware step limit — the validated path arrives at 8.2.
+// Raw step control, kept for mechanical testing and calibration. It bypasses
+// the units layer entirely, which is why it sits behind TEST_CONTROLS_ENABLED.
 void handleTestMotor() {
   if (server.method() == HTTP_DELETE) {
     motorStop();
@@ -313,27 +446,24 @@ void handleTestMotor() {
     JsonDocument doc;
     doc["ok"] = false;
     doc["error"] = "missing_parameter";
-    doc["detail"] = "Supply a step count as ?steps=<n>, negative to reverse";
     sendJson(400, doc);
+    return;
+  }
+
+  if (deliveryActive()) {
+    JsonDocument doc;
+    doc["ok"] = false;
+    doc["error"] = "delivery_in_progress";
+    sendJson(409, doc);
     return;
   }
 
   int32_t steps = server.arg("steps").toInt();
 
-  if (motorBusy()) {
-    JsonDocument doc;
-    doc["ok"] = false;
-    doc["error"] = "motor_busy";
-    doc["stepsRemaining"] = motorGet().stepsRemaining;
-    sendJson(409, doc);
-    return;
-  }
-
   if (!motorStart(steps)) {
     JsonDocument doc;
     doc["ok"] = false;
     doc["error"] = "rejected";
-    doc["detail"] = "Step count is zero or exceeds the firmware limit";
     doc["maxStepsPerCommand"] = MOTOR_MAX_STEPS_PER_COMMAND;
     sendJson(400, doc);
     return;
@@ -344,23 +474,19 @@ void handleTestMotor() {
   JsonDocument doc;
   doc["ok"] = true;
   doc["steps"] = steps;
-  doc["estimatedSeconds"] =
-      (abs(steps) * MOTOR_STEP_INTERVAL_US) / 1000000.0f;
+  doc["estimatedSeconds"] = (abs(steps) * MOTOR_STEP_INTERVAL_US) / 1000000.0f;
   sendJson(200, doc);
 }
 
 void handleRoot() {
   TemperatureReading t = temperatureGet();
-  MotorState m = motorGet();
+  DeliveryStatus d = deliveryGet();
 
-  String tempLine;
-  if (t.available) {
-    tempLine = String(t.celsius, 1) + " &deg;C (" +
-               String(temperatureStatusName(t.status)) + ")" +
-               (t.simulated ? " <b>SIMULATED</b>" : "");
-  } else {
-    tempLine = "unavailable";
-  }
+  String tempLine = t.available
+                        ? String(t.celsius, 1) + " &deg;C (" +
+                              String(temperatureStatusName(t.status)) + ")" +
+                              (t.simulated ? " <b>SIMULATED</b>" : "")
+                        : "unavailable";
 
   String html = "<!DOCTYPE html><html><head><meta charset='utf-8'>"
                 "<title>Insulin Pump Device</title></head><body>"
@@ -369,25 +495,21 @@ void handleRoot() {
                 "<p>State: <b>" + String(stateName()) + "</b></p>"
                 "<p>IP: " + WiFi.localIP().toString() + "</p>"
                 "<p>Uptime: " + String((millis() - bootMillis) / 1000) + " s</p>"
-                "<p>Polls served: " + String(pollCount) + "</p>"
                 "<hr>"
-                "<p>Sensor: " + String(temperatureChipName()) +
-                (temperatureSensorPresent()
-                     ? " at 0x" + String(temperatureAddress(), HEX)
-                     : "") + "</p>"
                 "<p>Temperature: " + tempLine + "</p>"
-                "<p>Display: " +
-                (displayPresent()
-                     ? "SSD1306 at 0x" + String(displayAddress(), HEX)
-                     : "not detected") + "</p>"
-                "<p>Motor: " + String(m.busy ? "running" : "idle") +
-                ", " + String(m.totalStepsForward) + " fwd / " +
-                String(m.totalStepsReverse) + " rev steps total</p>"
+                "<p>Delivery: <b>" + String(deliveryStateName(d.state)) +
+                "</b>, " + String(d.deliveredUnits, 2) + " / " +
+                String(d.requestedUnits, 2) + " U</p>"
+                "<p>Total delivered: " + String(d.totalUnitsDelivered, 2) +
+                " U over " + String(d.commandCount) + " commands</p>"
+                "<p>Firmware limit: " +
+                String(DELIVERY_MAX_UNITS_PER_COMMAND, 1) + " U per command, " +
+                String(DELIVERY_STEPS_PER_UNIT) + " steps per unit</p>"
                 "<hr>"
                 "<p><a href='/status'>/status</a> (JSON, polled by backend)</p>"
                 "<p><a href='/health'>/health</a> (JSON, liveness)</p>"
                 "<hr><p><small>Academic research prototype. "
-                "Not for clinical use.</small></p>"
+                "Not for clinical use. This rig pumps water.</small></p>"
                 "</body></html>";
   server.send(200, "text/html", html);
 }
@@ -463,13 +585,15 @@ void startServices() {
     server.on("/", handleRoot);
     server.on("/status", handleStatus);
     server.on("/health", handleHealth);
+    server.on("/deliver", HTTP_POST, handleDeliver);
+    server.on("/deliver", HTTP_DELETE, handleDeliverAbort);
 
     if (TEST_CONTROLS_ENABLED) {
       server.on("/test/temperature", HTTP_POST, handleTestTemperature);
       server.on("/test/temperature", HTTP_DELETE, handleTestTemperature);
       server.on("/test/motor", HTTP_POST, handleTestMotor);
       server.on("/test/motor", HTTP_DELETE, handleTestMotor);
-      Serial.println("  Test controls enabled (/test/temperature, /test/motor)");
+      Serial.println("  Test controls enabled");
     }
 
     server.onNotFound(handleNotFound);
@@ -500,10 +624,12 @@ void maintainWifi() {
     Serial.println("WiFi connection lost.");
     setState(STATE_WIFI_FAILED);
 
-    // Losing the network while the motor runs leaves nothing able to stop
-    // it. The safe response is to halt.
-    if (motorBusy()) {
-      Serial.println("  Motor halted: network lost mid-move.");
+    // Nothing can stop a delivery once the network is gone, so it stops
+    // itself. The partial amount is recorded and reported on reconnection.
+    if (deliveryActive()) {
+      Serial.println("  Delivery aborted: network lost mid-delivery.");
+      deliveryAbort();
+    } else if (motorBusy()) {
       motorStop();
     }
   }
@@ -537,20 +663,14 @@ void setup() {
   Serial.println("Academic research prototype. Not for clinical use.");
   Serial.println("=====================================");
 
-  // Motor first, so its pins are driven LOW before anything else runs. A
-  // floating ULN2003 input can energise a coil.
   motorBegin(MOTOR_IN1_PIN, MOTOR_IN2_PIN, MOTOR_IN3_PIN, MOTOR_IN4_PIN);
-  Serial.print("Motor on IN1=");
-  Serial.print(MOTOR_IN1_PIN);
-  Serial.print(" IN2=");
-  Serial.print(MOTOR_IN2_PIN);
-  Serial.print(" IN3=");
-  Serial.print(MOTOR_IN3_PIN);
-  Serial.print(" IN4=");
-  Serial.print(MOTOR_IN4_PIN);
-  Serial.print(", ");
-  Serial.print(MOTOR_HALF_STEPS_PER_REV);
-  Serial.println(" half-steps per revolution");
+  deliveryBegin();
+
+  Serial.print("Delivery: ");
+  Serial.print(DELIVERY_STEPS_PER_UNIT);
+  Serial.print(" steps/unit, firmware limit ");
+  Serial.print(DELIVERY_MAX_UNITS_PER_COMMAND, 1);
+  Serial.println(" U per command");
 
   Serial.print("I2C bus on SDA=");
   Serial.print(I2C_SDA_PIN);
@@ -562,16 +682,7 @@ void setup() {
     Serial.print(temperatureChipName());
     Serial.print(" at 0x");
     Serial.println(temperatureAddress(), HEX);
-
     temperatureUpdate();
-    TemperatureReading t = temperatureGet();
-    if (t.available) {
-      Serial.print("  Reading: ");
-      Serial.print(t.celsius, 1);
-      Serial.print(" C (");
-      Serial.print(temperatureStatusName(t.status));
-      Serial.println(")");
-    }
   } else {
     Serial.println("  Sensor: none found, temperature reports unavailable");
   }
@@ -592,8 +703,8 @@ void setup() {
 }
 
 void loop() {
-  // Stepping first and every pass: it is the only time-critical work here.
   motorUpdate();
+  deliveryUpdate();
 
   server.handleClient();
   maintainWifi();

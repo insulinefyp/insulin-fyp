@@ -7,8 +7,6 @@
 static const uint8_t SCREEN_WIDTH = 128;
 static const uint8_t SCREEN_HEIGHT = 64;
 
-// Common addresses for SSD1306 modules. Distinct from the BME280 at 0x76,
-// so both live on the same bus without conflict.
 static const uint8_t CANDIDATE_ADDRESSES[] = { 0x3C, 0x3D };
 
 // A full frame over I2C costs a few milliseconds and the bus is shared with
@@ -22,12 +20,13 @@ static bool present = false;
 static uint8_t address = 0;
 static uint32_t lastRenderMillis = 0;
 
-// What was last drawn, so an unchanged frame can be skipped.
 static float lastCelsius = -999.0f;
 static TemperatureStatus lastStatus = TEMP_UNAVAILABLE;
 static bool lastSimulated = false;
 static bool lastWifi = false;
 static uint32_t lastUptimeMinutes = 0xFFFFFFFF;
+static bool lastDeliveryActive = false;
+static float lastDelivered = -1.0f;
 
 bool displayBegin() {
   for (uint8_t i = 0; i < sizeof(CANDIDATE_ADDRESSES); i++) {
@@ -82,10 +81,13 @@ static bool frameChanged(const DisplayState& s) {
   if (t.status != lastStatus) return true;
   if (t.simulated != lastSimulated) return true;
   if (s.wifiConnected != lastWifi) return true;
+  if (s.deliveryActive != lastDeliveryActive) return true;
   if (s.uptimeSeconds / 60 != lastUptimeMinutes) return true;
 
-  // A tenth of a degree is the smallest change the screen shows, so smaller
-  // movement is not worth a redraw.
+  // A tenth of a unit is the smallest change the screen shows.
+  if (s.deliveryActive &&
+      fabsf(s.deliveryDeliveredUnits - lastDelivered) >= 0.05f) return true;
+
   if (t.available && fabsf(t.celsius - lastCelsius) >= 0.05f) return true;
 
   return false;
@@ -103,9 +105,6 @@ void displayUpdate(const DisplayState& state) {
 
   oled.clearDisplay();
 
-  // Title row, with the simulated flag on the right when an override is
-  // supplying the reading. A forced value must be obvious on the device
-  // itself, not only in the app.
   oled.setTextSize(1);
   oled.setCursor(0, 0);
   oled.print(F("INSULIN PUMP"));
@@ -117,8 +116,6 @@ void displayUpdate(const DisplayState& state) {
 
   oled.drawFastHLine(0, 10, SCREEN_WIDTH, SSD1306_WHITE);
 
-  // Temperature, large. The screen is read from across a bench, so the
-  // number that matters gets the space.
   oled.setTextSize(2);
   oled.setCursor(4, 18);
 
@@ -126,8 +123,6 @@ void displayUpdate(const DisplayState& state) {
     oled.print(t.celsius, 1);
     oled.print(F(" C"));
   } else {
-    // Not a blank and not a zero: the device says plainly that it does not
-    // have a reading.
     oled.print(F("--.- C"));
   }
 
@@ -137,10 +132,16 @@ void displayUpdate(const DisplayState& state) {
 
   oled.drawFastHLine(0, 50, SCREEN_WIDTH, SSD1306_WHITE);
 
-  // Connection row. The IP is on screen because when something is wrong,
-  // "what address is it on?" is the first question.
   oled.setCursor(0, 54);
-  if (state.wifiConnected) {
+
+  if (state.deliveryActive) {
+    // During a delivery the address is not what anyone is looking at.
+    oled.print(F("DELIVER "));
+    oled.print(state.deliveryDeliveredUnits, 1);
+    oled.print(F("/"));
+    oled.print(state.deliveryRequestedUnits, 1);
+    oled.print(F("U"));
+  } else if (state.wifiConnected) {
     oled.print(state.ipAddress);
     oled.setCursor(92, 54);
     uint32_t minutes = state.uptimeSeconds / 60;
@@ -162,5 +163,7 @@ void displayUpdate(const DisplayState& state) {
   lastSimulated = t.simulated;
   lastWifi = state.wifiConnected;
   lastUptimeMinutes = state.uptimeSeconds / 60;
+  lastDeliveryActive = state.deliveryActive;
+  lastDelivered = state.deliveryDeliveredUnits;
   lastRenderMillis = now;
 }
